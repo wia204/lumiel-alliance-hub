@@ -25,11 +25,12 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// A binding is explicitly approved by the operator. Capture additionally
-// requires a dedicated, informed opt-in role (never @everyone).
+// A legacy binding uses an explicit capture role. A self-service binding uses
+// the administrator-designated, visibly labelled live voice channel instead.
 type networkBinding struct {
 	guildID, channelID, roleID snowflake.ID
 	capture bool
+ selfService bool
 }
 
 func parseNetworkBindings(raw string, capture bool) ([]networkBinding, error) {
@@ -73,13 +74,13 @@ func validateNetworkBindings(calls, echoes []networkBinding) error {
 // entry, bot account, wrong role, or channel move fails closed.
 func (b networkBinding) connected(c *bot.Client, botID snowflake.ID) bool {
 	state, ok := c.Caches.VoiceState(b.guildID, botID)
-	return ok && state.ChannelID != nil && *state.ChannelID == b.channelID
+	return ok && state.ChannelID != nil && *state.ChannelID == b.channelID && b.registered(c)
 }
 
 func (b networkBinding) allow(c *bot.Client, botID, userID snowflake.ID) bool {
 	if userID == botID || !b.connected(c, botID) { return false }
 	member, ok := c.Caches.Member(b.guildID, userID)
-	if !ok || member.User.Bot || !slices.Contains(member.RoleIDs, b.roleID) { return false }
+	if !ok || member.User.Bot || (!b.selfService && !slices.Contains(member.RoleIDs, b.roleID)) { return false }
 	state, ok := c.Caches.VoiceState(b.guildID, userID)
 	return ok && state.ChannelID != nil && *state.ChannelID == b.channelID
 }
@@ -118,7 +119,7 @@ func runNetworkEndpoint(ctx context.Context, c *bot.Client, botID snowflake.ID, 
 		if ctx.Err() != nil { return }
 		channel, exists := c.Caches.Channel(b.channelID)
 		member, known := c.Caches.Member(b.guildID, botID)
-		if !exists || !known || channel.Type() != discord.ChannelTypeGuildVoice {
+		if !exists || !known || channel.Type() != discord.ChannelTypeGuildVoice || !b.registered(c) {
 			if current != nil { detach() }
 			return
 		}
@@ -175,7 +176,13 @@ func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.M
 	if err != nil { return err }
 	echoes, err := parseNetworkBindings(os.Getenv("NETWORK_ECHO_CHANNELS"), false)
 	if err != nil { return err }
-	if err := validateNetworkBindings(calls, echoes); err != nil { return err }
+	approved, err := parseSelfServiceGuilds(os.Getenv("NETWORK_SELF_SERVICE_GUILD_IDS"))
+ if err != nil { return err }
+ if len(approved) == 0 {
+  if err := validateNetworkBindings(calls, echoes); err != nil { return err }
+ } else {
+  for _, a := range calls { for _, b := range echoes { if a.channelID == b.channelID { return fmt.Errorf("capture and echo must use different channels") } } }
+ }
 	metrics, err := telemetry.NewMetrics(meter)
 	if err != nil { return err }
 	n := ally.NewNetworkWithLocalRelay()
@@ -196,7 +203,8 @@ func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.M
 		token string
 		id snowflake.ID
 		bindings []networkBinding
-	}{{callToken, callID, calls}, {echoToken, echoID, echoes}} {
+  capture bool
+	}{{callToken, callID, calls, true}, {echoToken, echoID, echoes, false}} {
 		stats := dave.NewStats()
 		stalls := dave.NewEncryptStalls()
 		c, err := NewOwnerClient(spec.token, stats, stalls, bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds, gateway.IntentGuildMembers, gateway.IntentGuildVoiceStates)))
@@ -210,10 +218,8 @@ func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.M
 		if err := c.OpenGateway(runCtx); err != nil { return fmt.Errorf("network Discord gateway connection failed") }
 		// These dedicated applications need no slash commands.
 		if _, err := c.Rest.SetGlobalCommands(c.ApplicationID, nil); err != nil { return fmt.Errorf("network command cleanup failed") }
-		for _, binding := range spec.bindings {
-			wg.Add(1)
-			go func() { defer wg.Done(); runNetworkEndpoint(runCtx, c, spec.id, binding, n, metrics) }()
-		}
+		wg.Add(1)
+  go func() { defer wg.Done(); reconcileNetworkEndpoints(runCtx, c, spec.id, spec.capture, spec.bindings, approved, n, metrics) }()
 	}
 	<-ctx.Done()
 	return nil

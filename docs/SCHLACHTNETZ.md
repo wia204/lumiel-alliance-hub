@@ -22,3 +22,18 @@ Two dedicated Discord applications share one continuously running Go process. Sc
 - No production release before a successful real Discord acceptance test.
 
 Current limitations: one channel per bot per guild; manually approved partner bindings; no persistent audio or web control API in this mode. Deployment and live acceptance need the hosting service and Discord administrator.
+
+## Self-service channel registration (development branch)
+
+The legacy mode remains unchanged unless a guild is explicitly added to NETWORK_SELF_SERVICE_GUILD_IDS. For each admitted guild, administrators independently install either bot and create exactly one of these ordinary voice channels (the Discord name is the persistent configuration):
+
+- **Schlachtruf - LIVE an die Allianz** — all human participants in this visibly labelled live-broadcast room may transmit to the alliance; no individual caller role. Administrators must inform participants before joining, including the receiving servers. No other voice room is captured.
+- **Schlachtecho - Allianz LIVE** — playback only; no microphone capture.
+
+The service discovers the channels automatically within its reconciliation cycle. Rename or delete a marked room to disable that endpoint; duplicate matching names disable that endpoint rather than choosing an arbitrary room. Removing the bot or guild access also disables the endpoint. A newly admitted guild does not require central channel IDs or changes when its channel changes. The guild admission list remains an operator-controlled security boundary; installing a public bot is not an entitlement to hear the network. The old role-based fixed endpoints still work for guilds outside the new list.
+
+Invite Schlachtruf: https://discord.com/oauth2/authorize?client_id=1576353219985281266&scope=bot&permissions=1049600
+
+Invite Schlachtecho: https://discord.com/oauth2/authorize?client_id=1576365057552556163&scope=bot&permissions=3146752
+
+Before moving an existing guild to self-service, create the labelled room(s), notify users and ensure bot permissions. The old web start/stop control is not available in automatic network mode. Run CI and perform live tests for parallel speakers, multiple senders, duplicate/renamed rooms, bot removal, restart and unknown guild rejection. Review the upstream Elastic License 2.0 before external rollout. Rotate the previously exposed credentials. No deployment until reviewed.

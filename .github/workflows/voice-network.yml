@@ -1,7 +1,7 @@
 name: Voice network verification
 on:
   push:
-    branches: [voice-network]
+    branches: [voice-network, voice-network-selfservice]
   workflow_dispatch:
 permissions:
   contents: read
