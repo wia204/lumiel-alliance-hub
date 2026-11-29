@@ -12,6 +12,7 @@ import (
 // A source and a receiver may coexist on the same guild, but its own audio
 // is not routed back to it. Each sender supplies a separately encoded stream.
 type Network struct {
+ includeLocal bool
  mu sync.RWMutex
  senders map[snowflake.ID]*networkSender
  receivers map[snowflake.ID]*networkReceiver
@@ -25,6 +26,14 @@ func NewNetwork() *Network {
   senders: make(map[snowflake.ID]*networkSender),
   receivers: make(map[snowflake.ID]*networkReceiver),
  }
+}
+
+// NewNetworkWithLocalRelay also routes to a receiver on the sender's guild.
+ // Callers must enforce distinct authorized voice channels.
+func NewNetworkWithLocalRelay() *Network {
+ n := NewNetwork()
+ n.includeLocal = true
+ return n
 }
 
 // RegisterSender returns a publish function and an idempotent detach
@@ -42,7 +51,7 @@ func (n *Network) RegisterSender(id snowflake.ID) (publish func([]byte), detach 
   defer n.mu.RUnlock()
   if n.senders[id]!=token || len(pkt)==0 { return }
   for target,receiver:=range n.receivers {
-   if target!=id { receiver.sink(id,opus.CopyOpusFrame(pkt)) }
+   if target!=id || n.includeLocal { receiver.sink(id,opus.CopyOpusFrame(pkt)) }
   }
  },func(){
   n.mu.Lock()
