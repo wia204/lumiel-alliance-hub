@@ -1,0 +1,26 @@
+name: Voice network verification
+on:
+  push:
+    branches: [voice-network]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine Go version
+        run: echo "GO_VERSION=$(awk '/^go / {print $2; exit}' go.mod)" >> "$GITHUB_ENV"
+      - name: Compile and run native tests
+        run: docker build --build-arg GO_VERSION="$GO_VERSION" --target network-test .
+      - name: Build deployment image
+        run: docker build --build-arg GO_VERSION="$GO_VERSION" --tag schlachtnetz:verified .
+      - name: Export verified image
+        run: docker save schlachtnetz:verified | gzip > schlachtnetz.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: schlachtnetz-linux-amd64
+          path: schlachtnetz.tar.gz
+          retention-days: 7
