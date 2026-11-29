@@ -105,9 +105,11 @@ func runNetworkEndpoint(ctx context.Context, c *bot.Client, botID snowflake.ID, 
 	attach := func(conn voice.Conn) error {
 		if b.capture {
 			var err error
-			stop, err = manager.AttachCall(ctx, conn, n, metrics.ForGuild(ctx, b.guildID), botID, func(userID snowflake.ID) bool {
+			stop, err = manager.AttachCallAuthorized(ctx, conn, n, metrics.ForGuild(ctx, b.guildID), botID, func(userID snowflake.ID) bool {
 				return ctx.Err() == nil && b.allow(c, botID, userID)
-			})
+			}, func() bool {
+                return ctx.Err() == nil && b.connected(c, botID)
+            })
 			return err
 		}
 		var err error

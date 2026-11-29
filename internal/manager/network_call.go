@@ -78,12 +78,25 @@ func (r *callReceiver) Close(){
 // Each human voice has its own decoder and input before guild-level mixing.
 // The returned stop function must be called on channel move or disconnect.
 func AttachCall(ctx context.Context,conn voice.Conn,network *ally.Network,gm telemetry.GuildMetrics,botID snowflake.ID,allow func(snowflake.ID)bool)(func(),error){
- if conn==nil||network==nil||allow==nil||botID==0{return nil,errors.New("call requires connection, network and explicit capture authorization")}
+ return AttachCallAuthorized(ctx,conn,network,gm,botID,allow,func()bool{return true})
+}
+
+// In addition to per-user packet admission, recheck the channel and partner
+// authorization at the mixed-audio egress. This drops already buffered audio
+// when a live room is renamed, the bot moves, or the partner is revoked.
+func guardedNetworkCallSink(publish func([]byte),authorized func()bool)func([]byte){
+ return func(pkt []byte){
+  if !authorized(){opus.PutEncodedFrame(pkt);return}
+  publish(pkt)
+ }
+}
+func AttachCallAuthorized(ctx context.Context,conn voice.Conn,network *ally.Network,gm telemetry.GuildMetrics,botID snowflake.ID,allow func(snowflake.ID)bool,authorized func()bool)(func(),error){
+ if conn==nil||network==nil||allow==nil||authorized==nil||botID==0{return nil,errors.New("call requires connection, network and explicit capture authorization")}
  if err:=ctx.Err();err!=nil{return nil,err}
  mx,err:=opus.NewMixer(gm.Opus)
  if err!=nil{return nil,err}
  publish,detach:=network.RegisterSender(gm.GuildID())
- mx.SetSink(publish)
+ mx.SetSink(guardedNetworkCallSink(publish,authorized))
  receiver:= &callReceiver{botID:botID,allow:allow,mixer:mx,inputs:make(map[snowflake.ID]callInput)}
  provider:=opus.NewEmptyVoiceProvider()
  conn.SetOpusFrameProvider(provider)
