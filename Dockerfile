@@ -54,6 +54,12 @@ RUN mkdir -p /licenses/debian && \
         fi; \
     done
 
+# Isolated test stage; no Discord credentials or live connections required.
+FROM builder AS network-test
+WORKDIR /src
+ENV LD_LIBRARY_PATH=/root/.local/lib
+RUN CGO_ENABLED=1 go test -count=1 ./internal/ally ./internal/bot ./internal/manager ./internal/manager/pipeline ./internal/opus ./internal/pool
+
 FROM builder AS sec
 
 ARG GOSEC_VERSION=v2.30.0
