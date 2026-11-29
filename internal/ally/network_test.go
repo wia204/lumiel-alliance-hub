@@ -57,3 +57,20 @@ func TestNetworkReplacedRegistrations(t *testing.T) {
  fresh(opus.CopyOpusFrame([]byte{2}))
  if calls!=1 {t.Fatalf("expected one delivery, got %d",calls)}
 }
+
+func TestNetworkLocalRelayOptIn(t *testing.T) {
+ n:=NewNetworkWithLocalRelay()
+ a,stopA:=n.RegisterSender(1)
+ defer stopA()
+ b,stopB:=n.RegisterSender(2)
+ defer stopB()
+ got:=map[snowflake.ID]int{}
+ stop:=n.RegisterReceiver(1,func(src snowflake.ID,p []byte){
+  defer opus.PutEncodedFrame(p)
+  got[src]++
+ })
+ defer stop()
+ a(opus.CopyOpusFrame([]byte{1}))
+ b(opus.CopyOpusFrame([]byte{2}))
+ if got[1]!=1||got[2]!=1 {t.Fatalf("expected both local and remote voice streams: %v",got)}
+}
