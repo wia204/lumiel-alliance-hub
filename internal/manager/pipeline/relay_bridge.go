@@ -51,6 +51,7 @@ type relayPeer struct {
 type relayBridge struct {
 	in         chan relayPacket
 	session    *ally.Session
+	attached func(snowflake.ID) bool
 	mixers     []*opus.Mixer
 	drop       func()
 	newDecoder func(sampleRate, channels int) (*hraban.Decoder, error)
@@ -207,7 +208,7 @@ func (b *relayBridge) detach(peer *relayPeer) {
 // decoder where one can be had: the old one's state belongs to another stream.
 func (b *relayBridge) reapDeparted() {
 	for src, peer := range b.peers {
-		if b.session.Attached(src) {
+		if b.attached != nil && b.attached(src) || b.attached == nil && b.session.Attached(src) {
 			continue
 		}
 		delete(b.peers, src)
