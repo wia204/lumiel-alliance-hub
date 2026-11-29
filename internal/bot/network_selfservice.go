@@ -64,6 +64,7 @@ func (b networkBinding) registered(c *bot.Client) bool {
  if !b.selfService { return true }
  // Verify the live label and guild on each frame; renamed/deleted channels
  // cannot keep transmitting while the reconciliation worker shuts down.
+ if _, ok := c.Caches.Guild(b.guildID); !ok { return false }
  ch, ok := c.Caches.Channel(b.channelID)
  return ok && ch.GuildID() == b.guildID && isNetworkChannel(ch, b.capture) &&
   !c.Caches.IsGuildUnready(b.guildID) && !c.Caches.IsGuildUnavailable(b.guildID)
