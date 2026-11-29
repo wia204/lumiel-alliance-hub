@@ -12,6 +12,7 @@ func TestCommandStateConsentAndPersistence(t *testing.T){
  if !s.speaker(10,20,1)||!s.speaker(10,20,2){t.Fatal("parallel speakers rejected")}
  if s.stop(10,2,1,false,false)==nil{t.Fatal("unprivileged speaker stopped another")}
  s.removeSpeaker(10,2);if s.speaker(10,20,2){t.Fatal("speaker move retained consent")}
+ if err=r.set(10,false);err!=nil{t.Fatal(err)};if err=r.set(10,true);err!=nil{t.Fatal(err)};if s.speaker(10,20,1){t.Fatal("reapproval restored stale consent")}
  if s.setRoom(10,false,20,2,20,false)==nil{t.Fatal("loop allowed")}
  if s.setRoom(10,true,21,3,21,false)==nil{t.Fatal("outsider moved bot")}
  s,err=openNetworkCommandState(path,r,nil,nil,nil);if err!=nil||!s.bound(10,true,20)||s.speaker(10,20,1){t.Fatal("channel persistence or consent reset failed",err)}

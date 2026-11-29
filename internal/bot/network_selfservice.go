@@ -61,7 +61,13 @@ func discoverNetworkBinding(c *bot.Client, guildID snowflake.ID, capture bool) (
 }
 
 func (b networkBinding) registered(c *bot.Client) bool {
- if b.commands != nil { return b.commands.bound(b.guildID,b.capture,b.channelID) }
+ if b.legacyCommands != nil && b.legacyCommands.overridden(b.guildID,b.capture){return false}
+ if b.commands != nil {
+  if !b.commands.bound(b.guildID,b.capture,b.channelID)||c.Caches.IsGuildUnready(b.guildID)||c.Caches.IsGuildUnavailable(b.guildID){return false}
+  if _,ok:=c.Caches.Guild(b.guildID);!ok{return false}
+  ch,ok:=c.Caches.Channel(b.channelID)
+  return ok&&ch.GuildID()==b.guildID&&ch.Type()==discord.ChannelTypeGuildVoice
+ }
  if b.registry != nil && !b.registry.allows(b.guildID,b.selfService) { return false }
  if !b.selfService { return true }
  // Verify the live label and guild on each frame; renamed/deleted channels
@@ -100,6 +106,7 @@ func reconcileNetworkEndpoints(ctx context.Context, c *bot.Client, botID snowfla
    // Removing a marked room must never revert to a legacy capture.
    if _, decided := decisions[b.guildID]; !decided && !commands.overridden(b.guildID,capture) {
     b.registry = registry
+    b.legacyCommands=commands
     desired[b.guildID] = b
    }
   }

@@ -39,28 +39,30 @@ func registerNetworkCommands(router handler.Router,c *bot.Client,botID snowflake
    if !c.Caches.MemberPermissionsInChannel(channel,bm).Has(required){return reply("Dem Bot fehlen die nötigen Sprachkanal-Berechtigungen.")}
    if err:=s.setRoom(g,capture,ch,u,ch,admin);err!=nil{return reply(err.Error())}
    if capture{return reply("Schlachtruf verbindet sich. Noch keine neue Sprecherfreigabe. /start überträgt deine Stimme live an alle Empfängerserver.")}
-   return reply("Schlachtecho verbindet sich. Die Wiedergabe startet automatisch.")}
+   return reply("Schlachtecho verbindet sich. Die Wiedergabe startet automatisch.")
   case "leave":
-   if err:=s.setRoom(g,capture,0,u,ch,admin);err!=nil{return reply(err.Error())};return reply("Verbindung beendet.")
+   if err:=s.setRoom(g,capture,0,u,ch,admin);err!=nil{return reply(err.Error())};return reply("Verbindung wird getrennt.")
   case "status":
    r:=s.room(g,capture);if r.Channel==0{return reply("Kein Sprachkanal gewählt. /join verbindet den Bot.")}
    v,ok:=c.Caches.VoiceState(g,botID);status:="Verbindung ausstehend";if ok&&v.ChannelID!=nil&&*v.ChannelID==r.Channel{status="Verbunden"}
    msg:=status+" · <#"+r.Channel.String()+">"
-   if capture{msg+=fmt.Sprintf("\nFreigegebene Sprecher: %d",len(s.activeSpeakers(g)));for _,id:=range s.activeSpeakers(g){msg+="\n<@"+id.String()+">"}}
+   if capture&&!s.overridden(g,true){return reply(msg+" · bisherige Rollenbindung. /join im Kanal stellt auf persönliche Sprecherfreigabe um.")}
+    if capture{msg+=fmt.Sprintf("\nFreigegebene Sprecher: %d",len(s.activeSpeakers(g)));for _,id:=range s.activeSpeakers(g){msg+="\n<@"+id.String()+">"}}
    return reply(msg)
   case "start":
    if !capture{return reply("Schlachtecho empfängt ausschließlich.")}
    if ch==0||!s.overridden(g,true)||s.room(g,true).Channel!=ch{return reply("Nutze /join im gewünschten Sprachkanal.")}
-   self:=true;targets:=[]string{};seen:=map[snowflake.ID]bool{}
-   for i:=1;i<=5;i++{if x,ok:=d.OptUser(fmt.Sprintf("user%d",i));ok{if len(seen)==0{self=false};seen[x.ID]=true;if x.ID==u{self=true;continue};if x.Bot{continue};v,ok:=c.Caches.VoiceState(g,x.ID);if ok&&v.ChannelID!=nil&&*v.ChannelID==ch{targets=append(targets,"<@"+x.ID.String()+">")}}}
+   self:=true;targets:=[]string{};targetIDs:=[]snowflake.ID{};seen:=map[snowflake.ID]bool{}
+   for i:=1;i<=5;i++{if x,ok:=d.OptUser(fmt.Sprintf("user%d",i));ok{if len(seen)==0{self=false};if seen[x.ID]{continue};seen[x.ID]=true;if x.ID==u{self=true;continue};if x.Bot{continue};v,ok:=c.Caches.VoiceState(g,x.ID);if ok&&v.ChannelID!=nil&&*v.ChannelID==ch{targets=append(targets,"<@"+x.ID.String()+">");targetIDs=append(targetIDs,x.ID)}}}
    msg:=""
    if self{if err:=s.start(g,ch,u);err!=nil{return reply(err.Error())};msg="Deine Stimme wird live an die Allianz übertragen. /stop beendet deine Freigabe. "}
-   if len(targets)>0{msg+="Eingeladene Sprecher: "+strings.Join(targets,", ")+". Jeder bestätigt die eigene Live-Übertragung mit /start."}
+   if len(targets)>0{msg+="Schlachtruf ruft "+strings.Join(targets,", ")+". Bestätigt eure eigene Live-Übertragung an die Allianz mit /start. /stop beendet sie.";return e.CreateMessage(discord.MessageCreate{Content:msg,AllowedMentions:&discord.AllowedMentions{Users:targetIDs}})}
    if msg==""{msg="Keine gültigen Sprecher im gewählten Sprachkanal."}
    return reply(msg)
   case "stop":
    if !capture{return reply("Schlachtecho empfängt ausschließlich.")}
-   target:=u;if x,ok:=d.OptUser("user");ok{target=x.ID};all,_:=d.OptBool("all")
+   if !s.overridden(g,true){return reply("Bisherige Rollenbindung aktiv. /join stellt auf persönliche Freigabe um; /leave trennt den Bot.")}
+    target:=u;if x,ok:=d.OptUser("user");ok{target=x.ID};all,_:=d.OptBool("all")
    if err:=s.stop(g,u,target,all,admin);err!=nil{return reply(err.Error())};return reply("Sprecherfreigabe beendet.")
   }
   return reply("Unbekannter Befehl.")

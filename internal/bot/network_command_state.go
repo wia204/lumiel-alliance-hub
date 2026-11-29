@@ -21,10 +21,11 @@ type networkCommandState struct {
  defaults map[networkCommandKey]networkCommandRoom
  rooms map[networkCommandKey]networkCommandRoom
  speakers map[snowflake.ID]map[snowflake.ID]bool
+ speakerEpoch map[snowflake.ID]uint64
 }
 
 func openNetworkCommandState(path string,r *networkPartnerRegistry,legacy map[snowflake.ID]bool,calls,echoes []networkBinding)(*networkCommandState,error){
- s:=&networkCommandState{path:path,registry:r,legacy:legacy,defaults:map[networkCommandKey]networkCommandRoom{},rooms:map[networkCommandKey]networkCommandRoom{},speakers:map[snowflake.ID]map[snowflake.ID]bool{}}
+ s:=&networkCommandState{path:path,registry:r,legacy:legacy,defaults:map[networkCommandKey]networkCommandRoom{},rooms:map[networkCommandKey]networkCommandRoom{},speakers:map[snowflake.ID]map[snowflake.ID]bool{},speakerEpoch:map[snowflake.ID]uint64{}}
  for _,bindings:=range [][]networkBinding{calls,echoes}{for _,b:=range bindings{s.defaults[networkCommandKey{b.guildID,b.capture}]=networkCommandRoom{Channel:b.channelID}}}
  raw,err:=os.ReadFile(path)
  if errors.Is(err,os.ErrNotExist){return s,nil};if err!=nil{return nil,err}
@@ -56,7 +57,7 @@ func(s *networkCommandState) bound(g snowflake.ID,capture bool,ch snowflake.ID)b
 func(s *networkCommandState) speaker(g,ch,u snowflake.ID)bool{
  s.mu.RLock();defer s.mu.RUnlock()
  r,ok:=s.rooms[networkCommandKey{g,true}]
- return ok&&r.Channel==ch&&s.admitted(g)&&s.speakers[g][u]
+ return ok&&r.Channel==ch&&s.admitted(g)&&s.speakerEpoch[g]==s.registry.epoch(g)&&s.speakers[g][u]
 }
 func(s *networkCommandState) removeSpeaker(g,u snowflake.ID){s.mu.Lock();defer s.mu.Unlock();delete(s.speakers[g],u)}
 func(s *networkCommandState) setRoom(g snowflake.ID,capture bool,ch,actor,actorChannel snowflake.ID,admin bool)error{
@@ -77,7 +78,8 @@ func(s *networkCommandState) start(g,ch,u snowflake.ID)error{
  s.mu.Lock();defer s.mu.Unlock()
  r,ok:=s.rooms[networkCommandKey{g,true}]
  if !s.admitted(g)||!ok||ch==0||r.Channel!=ch{return fmt.Errorf("Nutze zuerst /join im gewünschten Sprachkanal.")}
- if s.speakers[g]==nil{s.speakers[g]=map[snowflake.ID]bool{}}
+ epoch:=s.registry.epoch(g)
+ if s.speakers[g]==nil||s.speakerEpoch[g]!=epoch{s.speakers[g]=map[snowflake.ID]bool{};s.speakerEpoch[g]=epoch}
  s.speakers[g][u]=true;return nil
 }
 func(s *networkCommandState) stop(g,actor,target snowflake.ID,all,admin bool)error{
@@ -87,5 +89,5 @@ func(s *networkCommandState) stop(g,actor,target snowflake.ID,all,admin bool)err
  if all{delete(s.speakers,g)}else{delete(s.speakers[g],target)};return nil
 }
 func(s *networkCommandState) activeSpeakers(g snowflake.ID)[]snowflake.ID{
- s.mu.RLock();defer s.mu.RUnlock();out:=[]snowflake.ID{};for u:=range s.speakers[g]{out=append(out,u)};return out
+ s.mu.RLock();defer s.mu.RUnlock();out:=[]snowflake.ID{};if !s.admitted(g)||s.speakerEpoch[g]!=s.registry.epoch(g){return out};for u:=range s.speakers[g]{out=append(out,u)};return out
 }

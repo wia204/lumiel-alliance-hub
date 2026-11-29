@@ -28,10 +28,11 @@ type networkPartnerRegistry struct {
  path string
  defaults map[snowflake.ID]bool
  decisions map[snowflake.ID]bool
+ epochs map[snowflake.ID]uint64
 }
 
 func openNetworkPartnerRegistry(path string, defaults map[snowflake.ID]bool) (*networkPartnerRegistry,error) {
- r := &networkPartnerRegistry{path:path,defaults:make(map[snowflake.ID]bool),decisions:make(map[snowflake.ID]bool)}
+ r := &networkPartnerRegistry{path:path,defaults:make(map[snowflake.ID]bool),decisions:make(map[snowflake.ID]bool),epochs:make(map[snowflake.ID]uint64)}
  for id,v:=range defaults {r.defaults[id]=v}
  data,err:=os.ReadFile(path)
  if errors.Is(err,os.ErrNotExist) {return r,nil}
@@ -68,6 +69,8 @@ func (r *networkPartnerRegistry) allows(id snowflake.ID,selfService bool) bool {
  return !ok
 }
 
+func(r *networkPartnerRegistry) epoch(id snowflake.ID)uint64{r.mu.RLock();defer r.mu.RUnlock();return r.epochs[id]}
+
 func (r *networkPartnerRegistry) set(id snowflake.ID,approved bool) error {
  if id==0 {return fmt.Errorf("invalid guild ID")}
  r.mu.Lock()
@@ -90,6 +93,7 @@ func (r *networkPartnerRegistry) set(id snowflake.ID,approved bool) error {
  if err:=writeNetworkRegistry(r.path,data);err!=nil{return err}
  // Publish only after successful atomic persistence.
  r.decisions=next
+ r.epochs[id]++
  return nil
 }
 

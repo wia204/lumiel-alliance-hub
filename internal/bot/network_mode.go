@@ -34,6 +34,7 @@ type networkBinding struct {
  selfService bool
  registry *networkPartnerRegistry
  commands *networkCommandState
+ legacyCommands *networkCommandState
 }
 
 func parseNetworkBindings(raw string, capture bool) ([]networkBinding, error) {
