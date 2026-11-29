@@ -1,219 +1,220 @@
 package bot
 
 import (
- "context"
- "fmt"
- "log/slog"
- "os"
- "strings"
- "sync"
- "time"
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 
- "github.com/disgoorg/disgo/bot"
- "github.com/disgoorg/disgo/discord"
- "github.com/disgoorg/disgo/handler"
- "github.com/disgoorg/disgo/events"
- "github.com/disgoorg/disgo/gateway"
- "github.com/sealbro/go-discord-caller/internal/dave"
- "go.opentelemetry.io/otel/metric"
- "github.com/disgoorg/snowflake/v2"
- "github.com/sealbro/go-discord-caller/internal/ally"
- "github.com/sealbro/go-discord-caller/internal/manager"
- "github.com/sealbro/go-discord-caller/internal/pool"
- "github.com/sealbro/go-discord-caller/internal/telemetry"
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/sealbro/go-discord-caller/internal/ally"
+	"github.com/sealbro/go-discord-caller/internal/dave"
+	"github.com/sealbro/go-discord-caller/internal/guild"
+	"github.com/sealbro/go-discord-caller/internal/manager"
+	"github.com/sealbro/go-discord-caller/internal/pool"
+	"github.com/sealbro/go-discord-caller/internal/telemetry"
+	"go.opentelemetry.io/otel/metric"
 )
 
-// Experimental mode: explicitly authorized test guilds only. Production
-// self-service authorization will replace this bootstrap allowlist.
-type networkMode struct {
- mu sync.Mutex
- network *ally.Network
- lifecycle *manager.NetworkLifecycle
- metrics *telemetry.Metrics
- captureGuilds map[snowflake.ID]bool
- echoGuilds map[snowflake.ID]bool
- ctx context.Context
- active sync.Map // NetworkEndpoint -> channel ID
- consent sync.Map // [guild,user] -> channel ID
+// A binding is explicitly approved by the operator. Capture additionally
+// requires a dedicated, informed opt-in role (never @everyone).
+type networkBinding struct {
+	guildID, channelID, roleID snowflake.ID
+	capture bool
 }
 
-func newNetworkMode(metrics *telemetry.Metrics)(*networkMode,error){
- n:= &networkMode{network:ally.NewNetwork(),lifecycle:manager.NewNetworkLifecycle(),metrics:metrics,captureGuilds:make(map[snowflake.ID]bool),echoGuilds:make(map[snowflake.ID]bool)}
- for key,target:=range map[string]map[snowflake.ID]bool{"NETWORK_CAPTURE_GUILDS":n.captureGuilds,"NETWORK_ECHO_GUILDS":n.echoGuilds}{
-  for _,raw:=range strings.Split(os.Getenv(key),","){
-   raw=strings.TrimSpace(raw)
-   if raw==""{continue}
-   id,err:=snowflake.Parse(raw)
-   if err!=nil||id==0{return nil,fmt.Errorf("invalid %s",key)}
-   target[id]=true
-  }
- }
- if len(n.captureGuilds)==0||len(n.echoGuilds)==0{return nil,fmt.Errorf("network mode requires explicit capture and echo guilds")}
- return n,nil
+func parseNetworkBindings(raw string, capture bool) ([]networkBinding, error) {
+	var out []networkBinding
+	seen := map[snowflake.ID]bool{}
+	want := 2
+	if capture { want = 3 }
+	for _, entry := range strings.Split(raw, ",") {
+		if strings.TrimSpace(entry) == "" { continue }
+		parts := strings.Split(entry, ":")
+		if len(parts) != want { return nil, fmt.Errorf("invalid network binding format") }
+		ids := make([]snowflake.ID, want)
+		for i, part := range parts {
+			id, err := snowflake.Parse(strings.TrimSpace(part))
+			if err != nil || id == 0 { return nil, fmt.Errorf("invalid network binding ID") }
+			ids[i] = id
+		}
+		if seen[ids[0]] { return nil, fmt.Errorf("duplicate network guild binding") }
+		seen[ids[0]] = true
+		b := networkBinding{guildID: ids[0], channelID: ids[1], capture: capture}
+		if capture {
+			b.roleID = ids[2]
+			if b.roleID == b.guildID { return nil, fmt.Errorf("@everyone cannot be a capture role") }
+		}
+		out = append(out, b)
+	}
+	return out, nil
 }
 
-func(n *networkMode) allowed(gid snowflake.ID,capture bool)bool{
- if capture{return n.captureGuilds[gid]}
- return n.echoGuilds[gid]
+func validateNetworkBindings(calls, echoes []networkBinding) error {
+	if len(calls) == 0 || len(echoes) == 0 { return fmt.Errorf("at least one approved capture and echo channel required") }
+	for _, a := range calls {
+		for _, b := range echoes {
+			if a.channelID == b.channelID { return fmt.Errorf("capture and echo must use different channels") }
+		}
+	}
+	return nil
 }
 
-func networkCommands()[]discord.ApplicationCommandCreate{
- guildOnly:=[]discord.InteractionContextType{discord.InteractionContextTypeGuild}
- return []discord.ApplicationCommandCreate{
-  discord.SlashCommandCreate{Name:"join",Description:"Bot in deinen Sprachkanal holen und aktivieren",Contexts:guildOnly},
-  discord.SlashCommandCreate{Name:"speak",Description:"Eigene Stimme für die Live-Übertragung freigeben",Contexts:guildOnly},
-  discord.SlashCommandCreate{Name:"mute",Description:"Eigene Sprachfreigabe widerrufen",Contexts:guildOnly},
-  discord.SlashCommandCreate{Name:"leave",Description:"Bot trennen und Übertragung beenden",Contexts:guildOnly},
- }
+// Check the actual Discord state for every admitted frame. A missing cache
+// entry, bot account, wrong role, or channel move fails closed.
+func (b networkBinding) connected(c *bot.Client, botID snowflake.ID) bool {
+	state, ok := c.Caches.VoiceState(b.guildID, botID)
+	return ok && state.ChannelID != nil && *state.ChannelID == b.channelID
 }
 
-func(n *networkMode) register(client *bot.Client,router handler.Router,capture bool){
- router.SlashCommand("/join",func(_ discord.SlashCommandInteractionData,e *handler.CommandEvent)error{
-  gid:=e.GuildID()
-  member:=e.Member()
-  if gid==nil||member==nil||!member.Permissions.Has(discord.PermissionManageGuild)||!n.allowed(*gid,capture){return e.CreateMessage(ephemeral("Dieser Server oder Benutzer ist nicht freigegeben."))}
-  var ch snowflake.ID
-  for vs:=range client.Caches.VoiceStates(*gid){
-   if vs.UserID==member.Member.User.ID&&vs.ChannelID!=nil{ch=*vs.ChannelID;break}
-  }
-  if ch==0{return e.CreateMessage(ephemeral("Bitte zuerst einen Sprachkanal betreten."))}
-  if err:=e.DeferCreateMessage(true);err!=nil{return err}
-  go func(){
-   err:=n.join(client,*gid,ch,capture)
-   msg:="Schlachtecho verbunden."
-   if capture{msg="Schlachtruf verbunden. Sprecher müssen /speak zur Live-Übertragung an freigegebene Allianzserver bestätigen."}
-   if err!=nil{msg="Verbindung fehlgeschlagen.";slog.Warn("network join failed","err",err)}
-   _,_=e.CreateFollowupMessage(ephemeral(msg))
-  }()
-  return nil
- })
- if capture {
-  router.SlashCommand("/speak",func(_ discord.SlashCommandInteractionData,e *handler.CommandEvent)error{
-   gid,m:=e.GuildID(),e.Member()
-   if gid==nil||m==nil||m.Member.User.Bot||!n.allowed(*gid,true){return e.CreateMessage(ephemeral("Nicht freigegeben."))}
-   id:=m.Member.User.ID
-   ch,ok:=n.active.Load(manager.NetworkEndpoint{GuildID:*gid,Capture:true})
-   vs,present:=client.Caches.VoiceState(*gid,id)
-   if !ok||!present||vs.ChannelID==nil||*vs.ChannelID!=ch.(snowflake.ID){return e.CreateMessage(ephemeral("Bitte den aktiven Schlachtruf-Kanal betreten."))}
-   n.consent.Store([2]snowflake.ID{*gid,id},ch)
-   return e.CreateMessage(ephemeral("Deine Stimme wird live an freigegebene Allianzserver übertragen. /mute beendet deine Freigabe."))
-  })
-  router.SlashCommand("/mute",func(_ discord.SlashCommandInteractionData,e *handler.CommandEvent)error{
-   if gid,m:=e.GuildID(),e.Member();gid!=nil&&m!=nil{n.consent.Delete([2]snowflake.ID{*gid,m.Member.User.ID})}
-   return e.CreateMessage(ephemeral("Sprachfreigabe beendet."))
-  })
- }
- router.SlashCommand("/leave",func(_ discord.SlashCommandInteractionData,e *handler.CommandEvent)error{
-  gid:=e.GuildID()
-  member:=e.Member()
-  if gid==nil||member==nil||!member.Permissions.Has(discord.PermissionManageGuild){return e.CreateMessage(ephemeral("Keine Berechtigung."))}
-  if err:=e.DeferCreateMessage(true);err!=nil{return err}
-  go func(){
-   n.leave(client,*gid,capture)
-   _,_=e.CreateFollowupMessage(ephemeral("Bot getrennt."))
-  }()
-  return nil
- })
+func (b networkBinding) allow(c *bot.Client, botID, userID snowflake.ID) bool {
+	if userID == botID || !b.connected(c, botID) { return false }
+	member, ok := c.Caches.Member(b.guildID, userID)
+	if !ok || member.User.Bot || !slices.Contains(member.RoleIDs, b.roleID) { return false }
+	state, ok := c.Caches.VoiceState(b.guildID, userID)
+	return ok && state.ChannelID != nil && *state.ChannelID == b.channelID
 }
 
-func(n *networkMode) join(client *bot.Client,gid,ch snowflake.ID,capture bool)error{
- n.mu.Lock()
- defer n.mu.Unlock()
- if n.ctx==nil||n.ctx.Err()!=nil||!n.allowed(gid,capture){return fmt.Errorf("endpoint not authorized")}
- key:=manager.NetworkEndpoint{GuildID:gid,Capture:capture}
- n.active.Delete(key)
- if capture{n.clearConsent(gid)}
- _=n.lifecycle.Update(n.ctx,key,0,false,nil)
- ctx,cancel:=context.WithTimeout(n.ctx,25*time.Second)
- defer cancel()
- gv:=pool.NewGuildVoice(client.VoiceManager,ch)
- conn,err:=gv.Join(ctx,gid)
- if err!=nil{return err}
- err=n.lifecycle.Update(n.ctx,key,ch,true,func(ctx context.Context)(func(),error){
-  if capture {
-   return manager.AttachCall(ctx,conn,n.network,n.metrics.ForGuild(ctx,gid),client.ApplicationID,func(id snowflake.ID)bool{
-    approved,ok:=n.consent.Load([2]snowflake.ID{gid,id})
-    if !ok||approved!=ch{return false}
-    m,ok:=client.Caches.Member(gid,id)
-    if !ok||m.User.Bot{return false}
-    vs,ok:=client.Caches.VoiceState(gid,id)
-    self,connected:=client.Caches.VoiceState(gid,client.ApplicationID)
-    return ok&&vs.ChannelID!=nil&&*vs.ChannelID==ch&&connected&&self.ChannelID!=nil&&*self.ChannelID==ch
-   })
-  }
-  return manager.AttachEcho(ctx,conn,n.network,n.metrics.ForGuild(ctx,gid))
- })
- if err!=nil{gv.Leave(ctx,gid)}else{n.active.Store(key,ch)}
- return err
+// Each approved endpoint runs independently. No /join, /start, or relay code.
+// A lost or displaced connection is detached before rejoining the fixed
+// channel. A fresh voice gateway Ready rebuilds the audio attachment.
+func runNetworkEndpoint(ctx context.Context, c *bot.Client, botID snowflake.ID, b networkBinding, n *ally.Network, metrics *telemetry.Metrics) {
+	gv := pool.NewGuildVoice(c.VoiceManager, b.channelID).ForBot(botID)
+	var stop func()
+	var current voice.Conn
+	reconnect := make(chan struct{}, 1)
+	detach := func() {
+		if stop != nil { stop(); stop = nil }
+		current = nil
+		leaveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		gv.Leave(leaveCtx, b.guildID)
+	}
+	defer detach()
+	attach := func(conn voice.Conn) error {
+		if b.capture {
+			var err error
+			stop, err = manager.AttachCall(ctx, conn, n, metrics.ForGuild(ctx, b.guildID), botID, func(userID snowflake.ID) bool {
+				return ctx.Err() == nil && b.allow(c, botID, userID)
+			})
+			return err
+		}
+		var err error
+		stop, err = manager.AttachEchoAuthorized(ctx, conn, n, metrics.ForGuild(ctx, b.guildID), func() bool {
+			return ctx.Err() == nil && b.connected(c, botID)
+		})
+		return err
+	}
+	check := func() {
+		if ctx.Err() != nil { return }
+		channel, exists := c.Caches.Channel(b.channelID)
+		member, known := c.Caches.Member(b.guildID, botID)
+		if !exists || !known || channel.Type() != discord.ChannelTypeGuildVoice {
+			if current != nil { detach() }
+			return
+		}
+		perms := c.Caches.MemberPermissionsInChannel(channel, member)
+		required := discord.PermissionViewChannel | discord.PermissionConnect
+		if !b.capture { required |= discord.PermissionSpeak }
+		if !perms.Has(required) {
+			if current != nil { detach() }
+			return
+		}
+		if current != nil && b.connected(c, botID) && c.VoiceManager.GetConn(b.guildID) == current { return }
+		if current != nil { detach() }
+		joinCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		conn, err := gv.Join(joinCtx, b.guildID)
+		cancel()
+		if err != nil || conn == nil {
+			slog.Warn("network endpoint join failed", "guild", b.guildID.String(), "capture", b.capture)
+			return
+		}
+		current = conn
+		if err := attach(conn); err != nil {
+			slog.Warn("network audio attachment failed", "guild", b.guildID.String(), "capture", b.capture)
+			detach()
+			return
+		}
+		pool.OnVoiceReady(conn, func() {
+			select { case reconnect <- struct{}{}: default: }
+		})
+		slog.Info("network endpoint connected", "guild", b.guildID.String(), "channel", b.channelID.String(), "capture", b.capture)
+	}
+	ticker := time.NewTicker(5*time.Second)
+	defer ticker.Stop()
+	check()
+	for {
+		select {
+		case <-ctx.Done(): return
+		case <-ticker.C: check()
+		case <-reconnect:
+			if current == nil { continue }
+			// Full rejoin instead of reusing a stale DAVE audio pipeline.
+			detach()
+			check()
+		}
+	}
 }
 
-func(n *networkMode) leave(client *bot.Client,gid snowflake.ID,capture bool){
- n.mu.Lock()
- defer n.mu.Unlock()
- if n.ctx==nil{return}
- key:=manager.NetworkEndpoint{GuildID:gid,Capture:capture}
- n.active.Delete(key)
- if capture{n.clearConsent(gid)}
- _=n.lifecycle.Update(n.ctx,key,0,false,nil)
- ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
- defer cancel()
- pool.NewGuildVoice(client.VoiceManager,0).Leave(ctx,gid)
-}
-
-
-func(n *networkMode) clearConsent(gid snowflake.ID){
- n.consent.Range(func(k,v any)bool{if k.([2]snowflake.ID)[0]==gid{n.consent.Delete(k)};return true})
-}
-
-// RunNetwork starts the two independent Discord applications in one process.
-// No legacy commands, relay codes or legacy session manager are started.
-func RunNetwork(ctx context.Context,callToken,echoToken string,meter metric.Meter)error{
- if callToken==""||echoToken==""||callToken==echoToken{return fmt.Errorf("two distinct bot tokens required")}
- metrics,err:=telemetry.NewMetrics(meter)
- if err!=nil{return err}
- n,err:=newNetworkMode(metrics)
- if err!=nil{return err}
- n.ctx=ctx
- clients:=make([]*bot.Client,0,2)
- defer func(){
-  n.mu.Lock()
-  n.lifecycle.Close()
-  n.mu.Unlock()
-  for _,c:=range clients{closeCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second);c.Close(closeCtx);cancel()}
- }()
- for _,spec:=range []struct{token string;capture bool}{{callToken,true},{echoToken,false}}{
-  r:=handler.New()
-  stats:=dave.NewStats()
-  stalls:=dave.NewEncryptStalls()
-  c,err:=NewOwnerClient(spec.token,stats,stalls,bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds,gateway.IntentGuildMembers,gateway.IntentGuildVoiceStates)),bot.WithEventListeners(r))
-  if err!=nil{return err}
-  clients=append(clients,c)
-  capture:=spec.capture
-  n.register(c,r,capture)
-  changed:=func(gid,uid snowflake.ID){
-   if uid!=c.ApplicationID{if capture{n.consent.Delete([2]snowflake.ID{gid,uid})};return}
-   go func(){
-    n.mu.Lock()
-    defer n.mu.Unlock()
-    key:=manager.NetworkEndpoint{GuildID:gid,Capture:capture}
-    ch,ok:=n.active.Load(key)
-    if !ok{return}
-    vs,ok:=c.Caches.VoiceState(gid,uid)
-    if ok&&vs.ChannelID!=nil&&*vs.ChannelID==ch.(snowflake.ID){return}
-    n.active.Delete(key)
-    if capture{n.clearConsent(gid)}
-    _=n.lifecycle.Update(ctx,key,0,false,nil)
-    leaveCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
-    defer cancel()
-    pool.NewGuildVoice(c.VoiceManager,0).Leave(leaveCtx,gid)
-   }()
-  }
-  c.AddEventListeners(bot.NewListenerFunc(func(e *events.GuildVoiceLeave){changed(e.VoiceState.GuildID,e.Member.User.ID)}),bot.NewListenerFunc(func(e *events.GuildVoiceMove){changed(e.VoiceState.GuildID,e.Member.User.ID)}))
-  if err:=c.OpenGateway(ctx);err!=nil{return err}
-  commands:=networkCommands()
-  if !capture{commands=[]discord.ApplicationCommandCreate{commands[0],commands[3]}}
-  if _,err:=c.Rest.SetGlobalCommands(c.ApplicationID,commands);err!=nil{return err}
- }
- <-ctx.Done()
- return nil
+// RunNetwork runs the two separate Discord applications on one persistent
+// process. Their audio distributor is shared; no audio is written to disk.
+func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.Meter) error {
+	callID, callOK := guild.BotUserID(callToken)
+	echoID, echoOK := guild.BotUserID(echoToken)
+	if !callOK || !echoOK || callID == echoID { return fmt.Errorf("two distinct valid bot tokens required") }
+	calls, err := parseNetworkBindings(os.Getenv("NETWORK_CAPTURE_CHANNELS"), true)
+	if err != nil { return err }
+	echoes, err := parseNetworkBindings(os.Getenv("NETWORK_ECHO_CHANNELS"), false)
+	if err != nil { return err }
+	if err := validateNetworkBindings(calls, echoes); err != nil { return err }
+	metrics, err := telemetry.NewMetrics(meter)
+	if err != nil { return err }
+	n := ally.NewNetworkWithLocalRelay()
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var clients []*bot.Client
+	defer func() {
+		cancel()
+		wg.Wait()
+		for _, c := range clients {
+			closeCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+			c.Close(closeCtx)
+			done()
+		}
+		pool.CloseAllAudioSenders()
+	}()
+	for _, spec := range []struct {
+		token string
+		id snowflake.ID
+		bindings []networkBinding
+	}{{callToken, callID, calls}, {echoToken, echoID, echoes}} {
+		stats := dave.NewStats()
+		stalls := dave.NewEncryptStalls()
+		c, err := NewOwnerClient(spec.token, stats, stalls, bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds, gateway.IntentGuildMembers, gateway.IntentGuildVoiceStates)))
+		if err != nil { return fmt.Errorf("network Discord client initialization failed") }
+		clients = append(clients, c)
+		// Keep the role cache current for humans in the live voice channel.
+		c.AddEventListeners(
+			bot.NewListenerFunc(func(e *events.GuildVoiceJoin) { c.Caches.MemberCache().Put(e.VoiceState.GuildID, e.Member.User.ID, e.Member) }),
+			bot.NewListenerFunc(func(e *events.GuildMemberUpdate) { c.Caches.MemberCache().Put(e.GuildID, e.Member.User.ID, e.Member) }),
+		)
+		if err := c.OpenGateway(runCtx); err != nil { return fmt.Errorf("network Discord gateway connection failed") }
+		// These dedicated applications need no slash commands.
+		if _, err := c.Rest.SetGlobalCommands(c.ApplicationID, nil); err != nil { return fmt.Errorf("network command cleanup failed") }
+		for _, binding := range spec.bindings {
+			wg.Add(1)
+			go func() { defer wg.Done(); runNetworkEndpoint(runCtx, c, spec.id, binding, n, metrics) }()
+		}
+	}
+	<-ctx.Done()
+	return nil
 }
