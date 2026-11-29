@@ -5,9 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"fmt"
-	"os"
-	"strings"
-	"strconv"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
@@ -292,34 +289,8 @@ func (h *CommandHandlers) followUp(e *handler.CommandEvent, content string) {
 // explicitly consenting, preconfigured guest guilds. The existing manager
 // retains all voice permissions, role filters, and session cleanup.
 func (h *CommandHandlers) connectAllianceGuests(ctx context.Context, host snowflake.ID, code ally.Code) string {
- if code == "" || os.Getenv("ALLIANCE_HOST_GUILD_ID") != host.String() { return "" }
- seen := map[snowflake.ID]bool{host:true}
- joined, failed := 0, 0
- for _, raw := range strings.Split(os.Getenv("ALLIANCE_GUEST_GUILD_IDS"), ",") {
-  raw = strings.TrimSpace(raw)
-  if raw == "" { continue }
-  n, err := strconv.ParseUint(raw, 10, 64)
-  if err != nil || n == 0 { failed++; continue }
-  id := snowflake.ID(n)
-  if seen[id] { continue }
-  seen[id] = true
-  if ctx.Err() != nil { break }
-  h.manager.EnsureGuildReady(id)
-  if h.manager.SetupLocked(id) || len(h.manager.CheckGuildChannelAccess(id)) > 0 {
-   failed++; continue
-  }
-  status := h.manager.GetStatus(id)
-  ready, _, _ := status.SpeakerCounts()
-  if status.GuildName == "" || ready == 0 { failed++; continue }
-  guestCtx, cancel := context.WithCancel(ctx)
-  if _, err := h.manager.JoinSession(guestCtx, id, cancel, guild.RaidModeAllyListener, code); err != nil {
-   cancel()
-   failed++
-   slog.Warn("alliance automatic guest join failed", "guildID", id.String(), "err", err)
-   continue
-  }
-  joined++
- }
- if joined + failed == 0 { return "" }
- return fmt.Sprintf("\nAllianz-Empfänger: %d automatisch verbunden, %d nicht verbunden.", joined, failed)
+ configuredHost, guests, err := allianceGuildConfig()
+ if err != nil || configuredHost != host || code == "" || len(guests)==0 { return "" }
+ joined,failed:=joinApprovedAllianceGuests(ctx,h.manager,host,guests,code)
+ return fmt.Sprintf("\nAllianz-Empfänger: %d automatisch verbunden, %d nicht verbunden.",joined,failed)
 }
