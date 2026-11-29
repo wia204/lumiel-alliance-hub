@@ -31,6 +31,7 @@ type networkBinding struct {
 	guildID, channelID, roleID snowflake.ID
 	capture bool
  selfService bool
+ registry *networkPartnerRegistry
 }
 
 func parseNetworkBindings(raw string, capture bool) ([]networkBinding, error) {
@@ -178,15 +179,21 @@ func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.M
 	if err != nil { return err }
 	approved, err := parseSelfServiceGuilds(os.Getenv("NETWORK_SELF_SERVICE_GUILD_IDS"))
  if err != nil { return err }
- if len(approved) == 0 {
-  if err := validateNetworkBindings(calls, echoes); err != nil { return err }
- } else {
-  for _, a := range calls { for _, b := range echoes { if a.channelID == b.channelID { return fmt.Errorf("capture and echo must use different channels") } } }
- }
+ for _, a := range calls { for _, b := range echoes { if a.channelID == b.channelID { return fmt.Errorf("capture and echo must use different channels") } } }
+ path := os.Getenv("STORE_PATH")
+ if path == "" { path = "store.yaml" }
+ registry, err := openNetworkPartnerRegistry(path+".network-partners.json", approved)
+ if err != nil { return fmt.Errorf("open partner registry: %w",err) }
+ legacyGuilds := make(map[snowflake.ID]bool)
+ for _, b := range calls { legacyGuilds[b.guildID] = true }
+ for _, b := range echoes { legacyGuilds[b.guildID] = true }
+
 	metrics, err := telemetry.NewMetrics(meter)
 	if err != nil { return err }
 	n := ally.NewNetworkWithLocalRelay()
 	runCtx, cancel := context.WithCancel(ctx)
+ stopControl := startNetworkPartnerControl(runCtx, registry, legacyGuilds)
+ defer stopControl()
 	var wg sync.WaitGroup
 	var clients []*bot.Client
 	defer func() {
@@ -219,7 +226,7 @@ func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.M
 		// These dedicated applications need no slash commands.
 		if _, err := c.Rest.SetGlobalCommands(c.ApplicationID, nil); err != nil { return fmt.Errorf("network command cleanup failed") }
 		wg.Add(1)
-  go func() { defer wg.Done(); reconcileNetworkEndpoints(runCtx, c, spec.id, spec.capture, spec.bindings, approved, n, metrics) }()
+  go func() { defer wg.Done(); reconcileNetworkEndpoints(runCtx, c, spec.id, spec.capture, spec.bindings, registry, n, metrics) }()
 	}
 	<-ctx.Done()
 	return nil

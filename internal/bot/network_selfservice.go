@@ -61,6 +61,7 @@ func discoverNetworkBinding(c *bot.Client, guildID snowflake.ID, capture bool) (
 }
 
 func (b networkBinding) registered(c *bot.Client) bool {
+ if b.registry != nil && !b.registry.allows(b.guildID,b.selfService) { return false }
  if !b.selfService { return true }
  // Verify the live label and guild on each frame; renamed/deleted channels
  // cannot keep transmitting while the reconciliation worker shuts down.
@@ -79,7 +80,7 @@ type endpointWorker struct {
 // One supervisor per application. Only its workers can attach audio.
 // Stop and await a replaced worker before joining a different channel in
 // the same guild; otherwise the old worker's deferred leave could eject it.
-func reconcileNetworkEndpoints(ctx context.Context, c *bot.Client, botID snowflake.ID, capture bool, legacy []networkBinding, approved map[snowflake.ID]bool, n *ally.Network, metrics *telemetry.Metrics) {
+func reconcileNetworkEndpoints(ctx context.Context, c *bot.Client, botID snowflake.ID, capture bool, legacy []networkBinding, registry *networkPartnerRegistry, n *ally.Network, metrics *telemetry.Metrics) {
  running := make(map[snowflake.ID]endpointWorker)
  stop := func(id snowflake.ID, w endpointWorker) {
   w.cancel()
@@ -92,13 +93,21 @@ func reconcileNetworkEndpoints(ctx context.Context, c *bot.Client, botID snowfla
  }()
  reconcile := func() {
   desired := make(map[snowflake.ID]networkBinding)
+  decisions := registry.snapshot()
   for _, b := range legacy {
-   // Explicit self-service mode supersedes legacy configuration; removing
-   // the marked channel must not silently revert to an old capture channel.
-   if !approved[b.guildID] { desired[b.guildID] = b }
+   // Explicit approval or revocation supersedes the old fixed binding.
+   // Removing a marked room must never revert to a legacy capture.
+   if _, decided := decisions[b.guildID]; !decided {
+    b.registry = registry
+    desired[b.guildID] = b
+   }
   }
-  for id := range approved {
-   if b, ok := discoverNetworkBinding(c, id, capture); ok { desired[id] = b }
+  for id, approved := range decisions {
+   if !approved { continue }
+   if b, ok := discoverNetworkBinding(c, id, capture); ok {
+    b.registry = registry
+    desired[id] = b
+   }
   }
   for id, w := range running {
    if b, ok := desired[id]; !ok || b != w.binding { stop(id, w) }
