@@ -255,6 +255,8 @@ func (b *Bot) Run(ctx context.Context) error {
 		)
 	}
 	b.poolSvc.StartVerificationPoll(ctx, time.Hour)
+	closeAllianceControl := startAllianceControl(ctx, b.manager)
+	defer closeAllianceControl()
 
 	slog.InfoContext(ctx, "bot is running. Press Ctrl+C to stop.")
 
