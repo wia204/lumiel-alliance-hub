@@ -49,6 +49,13 @@ func run(cfg *config.Config) error {
 
 	telemetry.SetVoiceLogLevel(cfg.VoiceLogLevel)
 
+	if os.Getenv("VOICE_NETWORK_MODE") == "true" {
+		if err := bot.RunNetwork(ctx, cfg.OwnerBotToken, os.Getenv("DISCORD_ECHO_BOT_TOKEN"), otel.Meter(telemetry.ServiceName)); err != nil {
+			return failed("voice network error", err)
+		}
+		return nil
+	}
+
 	st, err := store.NewYAMLStore(cfg.StorePath)
 	if err != nil {
 		return failed("failed to open store", err, slog.String("path", cfg.StorePath))
