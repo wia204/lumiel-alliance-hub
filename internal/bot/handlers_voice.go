@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"fmt"
+	"os"
+	"strings"
+	"strconv"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
@@ -191,6 +195,7 @@ func (h *CommandHandlers) handleStartVoiceRaid(guildID snowflake.ID, loc *i18n.L
 		msg += h.speakersJoinedLine(loc, guildID, len(missing))
 		msg += skipped
 		slog.InfoContext(cmdCtx, "voice raid started")
+		msg += h.connectAllianceGuests(ctx, guildID, relayCode)
 		h.followUpWithStatusButton(e, loc, msg)
 	}()
 
@@ -281,4 +286,40 @@ func (h *CommandHandlers) followUp(e *handler.CommandEvent, content string) {
 	if _, err := e.CreateFollowupMessage(ephemeral(content)); err != nil {
 		slog.Warn("failed to send follow-up message", slog.Any("err", err))
 	}
+}
+
+// connectAllianceGuests is opt-in. The hosting operator configures the host and
+// explicitly consenting, preconfigured guest guilds. The existing manager
+// retains all voice permissions, role filters, and session cleanup.
+func (h *CommandHandlers) connectAllianceGuests(ctx context.Context, host snowflake.ID, code ally.Code) string {
+ if code == "" || os.Getenv("ALLIANCE_HOST_GUILD_ID") != host.String() { return "" }
+ seen := map[snowflake.ID]bool{host:true}
+ joined, failed := 0, 0
+ for _, raw := range strings.Split(os.Getenv("ALLIANCE_GUEST_GUILD_IDS"), ",") {
+  raw = strings.TrimSpace(raw)
+  if raw == "" { continue }
+  n, err := strconv.ParseUint(raw, 10, 64)
+  if err != nil || n == 0 { failed++; continue }
+  id := snowflake.ID(n)
+  if seen[id] { continue }
+  seen[id] = true
+  if ctx.Err() != nil { break }
+  h.manager.EnsureGuildReady(id)
+  if h.manager.SetupLocked(id) || len(h.manager.CheckGuildChannelAccess(id)) > 0 {
+   failed++; continue
+  }
+  status := h.manager.GetStatus(id)
+  ready, _, _ := status.SpeakerCounts()
+  if status.GuildName == "" || ready == 0 { failed++; continue }
+  guestCtx, cancel := context.WithCancel(ctx)
+  if _, err := h.manager.JoinSession(guestCtx, id, cancel, guild.RaidModeAllyListener, code); err != nil {
+   cancel()
+   failed++
+   slog.Warn("alliance automatic guest join failed", "guildID", id.String(), "err", err)
+   continue
+  }
+  joined++
+ }
+ if joined + failed == 0 { return "" }
+ return fmt.Sprintf("\nAllianz-Empfänger: %d automatisch verbunden, %d nicht verbunden.", joined, failed)
 }
