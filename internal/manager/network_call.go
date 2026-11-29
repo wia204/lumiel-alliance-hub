@@ -14,6 +14,10 @@ import (
  "github.com/sealbro/go-discord-caller/internal/telemetry"
 )
 
+// Recheck individual consent at the mixer input, including queued frames.
+type authorizedCallSource struct{*opus.SourceBuffer;allow func()bool}
+func(s *authorizedCallSource)Pull()(opus.Frame,bool){if !s.allow(){s.Drain();return opus.Frame{},false};return s.SourceBuffer.Pull()}
+
 type callInput struct {
  decoder *hraban.Decoder
  buffer *opus.SourceBuffer
@@ -42,7 +46,7 @@ func (r *callReceiver) ReceiveOpusFrame(id snowflake.ID,p *voice.Packet) error {
   if err!=nil{return err}
   input=callInput{decoder:dec,buffer:opus.NewSourceBuffer(func(){})}
   r.inputs[id]=input
-  r.mixer.AddInput(id,input.buffer)
+  r.mixer.AddInput(id, &authorizedCallSource{SourceBuffer:input.buffer,allow:func()bool{return r.allow(id)}})
  }
  pcm:=opus.GetPCM()
  n,err:=input.decoder.Decode(p.Opus,pcm)

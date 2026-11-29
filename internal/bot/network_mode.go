@@ -14,6 +14,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
+ "github.com/disgoorg/disgo/handler"
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/sealbro/go-discord-caller/internal/ally"
@@ -32,6 +33,7 @@ type networkBinding struct {
 	capture bool
  selfService bool
  registry *networkPartnerRegistry
+ commands *networkCommandState
 }
 
 func parseNetworkBindings(raw string, capture bool) ([]networkBinding, error) {
@@ -81,8 +83,9 @@ func (b networkBinding) connected(c *bot.Client, botID snowflake.ID) bool {
 func (b networkBinding) allow(c *bot.Client, botID, userID snowflake.ID) bool {
 	if userID == botID || !b.connected(c, botID) { return false }
 	member, ok := c.Caches.Member(b.guildID, userID)
-	if !ok || member.User.Bot || (!b.selfService && !slices.Contains(member.RoleIDs, b.roleID)) { return false }
-	state, ok := c.Caches.VoiceState(b.guildID, userID)
+	if !ok || member.User.Bot || (b.commands == nil && !b.selfService && !slices.Contains(member.RoleIDs, b.roleID)) { return false }
+	if b.commands != nil && !b.commands.speaker(b.guildID,b.channelID,userID) { return false }
+ state, ok := c.Caches.VoiceState(b.guildID, userID)
 	return ok && state.ChannelID != nil && *state.ChannelID == b.channelID
 }
 
@@ -190,6 +193,8 @@ func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.M
  for _, b := range calls { legacyGuilds[b.guildID] = true }
  for _, b := range echoes { legacyGuilds[b.guildID] = true }
 
+ commands, err := openNetworkCommandState(path+".network-channels.json", registry, legacyGuilds, calls, echoes)
+ if err != nil {return fmt.Errorf("open voice channel state: %w",err)}
 	metrics, err := telemetry.NewMetrics(meter)
 	if err != nil { return err }
 	n := ally.NewNetworkWithLocalRelay()
@@ -214,21 +219,23 @@ func RunNetwork(ctx context.Context, callToken, echoToken string, meter metric.M
 		bindings []networkBinding
   capture bool
 	}{{callToken, callID, calls, true}, {echoToken, echoID, echoes, false}} {
-		stats := dave.NewStats()
+		router := handler.New()
+  stats := dave.NewStats()
 		stalls := dave.NewEncryptStalls()
-		c, err := NewOwnerClient(spec.token, stats, stalls, bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds, gateway.IntentGuildMembers, gateway.IntentGuildVoiceStates)))
+		c, err := NewOwnerClient(spec.token, stats, stalls, bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds, gateway.IntentGuildMembers, gateway.IntentGuildVoiceStates)), bot.WithEventListeners(router))
 		if err != nil { return fmt.Errorf("network Discord client initialization failed") }
 		clients = append(clients, c)
+  registerNetworkCommands(router,c,spec.id,spec.capture,commands)
+  c.AddEventListeners(bot.NewListenerFunc(func(e *events.GuildVoiceLeave){commands.removeSpeaker(e.VoiceState.GuildID,e.Member.User.ID)}),bot.NewListenerFunc(func(e *events.GuildVoiceMove){commands.removeSpeaker(e.VoiceState.GuildID,e.Member.User.ID)}))
 		// Keep the role cache current for humans in the live voice channel.
 		c.AddEventListeners(
 			bot.NewListenerFunc(func(e *events.GuildVoiceJoin) { c.Caches.MemberCache().Put(e.VoiceState.GuildID, e.Member.User.ID, e.Member) }),
 			bot.NewListenerFunc(func(e *events.GuildMemberUpdate) { c.Caches.MemberCache().Put(e.GuildID, e.Member.User.ID, e.Member) }),
 		)
 		if err := c.OpenGateway(runCtx); err != nil { return fmt.Errorf("network Discord gateway connection failed") }
-		// These dedicated applications need no slash commands.
-		if _, err := c.Rest.SetGlobalCommands(c.ApplicationID, nil); err != nil { return fmt.Errorf("network command cleanup failed") }
+		if _, err := c.Rest.SetGlobalCommands(c.ApplicationID, buildNetworkCommands(spec.capture)); err != nil { return fmt.Errorf("network command registration failed") }
 		wg.Add(1)
-  go func() { defer wg.Done(); reconcileNetworkEndpoints(runCtx, c, spec.id, spec.capture, spec.bindings, registry, n, metrics) }()
+  go func() { defer wg.Done(); reconcileNetworkEndpoints(runCtx, c, spec.id, spec.capture, spec.bindings, registry, commands, n, metrics) }()
 	}
 	<-ctx.Done()
 	return nil

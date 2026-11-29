@@ -61,6 +61,7 @@ func discoverNetworkBinding(c *bot.Client, guildID snowflake.ID, capture bool) (
 }
 
 func (b networkBinding) registered(c *bot.Client) bool {
+ if b.commands != nil { return b.commands.bound(b.guildID,b.capture,b.channelID) }
  if b.registry != nil && !b.registry.allows(b.guildID,b.selfService) { return false }
  if !b.selfService { return true }
  // Verify the live label and guild on each frame; renamed/deleted channels
@@ -80,7 +81,7 @@ type endpointWorker struct {
 // One supervisor per application. Only its workers can attach audio.
 // Stop and await a replaced worker before joining a different channel in
 // the same guild; otherwise the old worker's deferred leave could eject it.
-func reconcileNetworkEndpoints(ctx context.Context, c *bot.Client, botID snowflake.ID, capture bool, legacy []networkBinding, registry *networkPartnerRegistry, n *ally.Network, metrics *telemetry.Metrics) {
+func reconcileNetworkEndpoints(ctx context.Context, c *bot.Client, botID snowflake.ID, capture bool, legacy []networkBinding, registry *networkPartnerRegistry, commands *networkCommandState, n *ally.Network, metrics *telemetry.Metrics) {
  running := make(map[snowflake.ID]endpointWorker)
  stop := func(id snowflake.ID, w endpointWorker) {
   w.cancel()
@@ -97,17 +98,14 @@ func reconcileNetworkEndpoints(ctx context.Context, c *bot.Client, botID snowfla
   for _, b := range legacy {
    // Explicit approval or revocation supersedes the old fixed binding.
    // Removing a marked room must never revert to a legacy capture.
-   if _, decided := decisions[b.guildID]; !decided {
+   if _, decided := decisions[b.guildID]; !decided && !commands.overridden(b.guildID,capture) {
     b.registry = registry
     desired[b.guildID] = b
    }
   }
-  for id, approved := range decisions {
-   if !approved { continue }
-   if b, ok := discoverNetworkBinding(c, id, capture); ok {
-    b.registry = registry
-    desired[id] = b
-   }
+  for id, ch := range commands.active(capture) {
+   if ch == 0 { continue }
+   desired[id] = networkBinding{guildID:id,channelID:ch,capture:capture,commands:commands}
   }
   for id, w := range running {
    if b, ok := desired[id]; !ok || b != w.binding { stop(id, w) }
